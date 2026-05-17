@@ -1,0 +1,90 @@
+# ==============================================================================
+# Go Binaries and Executables
+# ==============================================================================
+# Compiled binaries, executable outputs, and library files
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binaries and output files
+*.test
+*.out
+*.prof
+coverage.out
+profile.out
+
+# Go vendoring (uncomment if you want to ignore the vendor folder)
+# vendor/
+
+# ==============================================================================
+# Environment and Credential Files (CRITICAL SECRETS)
+# ==============================================================================
+# Local environment configurations (never commit these)
+.env
+.env.local
+.env.*.local
+.env.development
+.env.test
+.env.production
+
+# Keep the example file committed so team members have a template
+!.env.example
+
+# Service account keys, GCP, Firebase, AWS credentials
+*creds*.json
+*credential*.json
+credentials*.json
+service-account*.json
+firebase-adminsdk*.json
+*.pem
+*.key
+id_rsa
+id_rsa.pub
+
+# Credentials directories
+credentials/
+secrets/
+.gcloud/
+.aws/
+*.md/
+
+# ==============================================================================
+# IDE, Editors, and OS-Specific Files
+# ==============================================================================
+# VS Code
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+
+# JetBrains (GoLand, IntelliJ, etc.)
+.idea/
+
+# Windows system files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editor swap and temp files
+*.sw?
+*~
+*.bak
+*.tmp
+*.temp
+
+# ==============================================================================
+# Developer Tools & AI CLI Configurations
+# ==============================================================================
+# Local AI tools/agent workspace states
+.claude/
+clippy/
