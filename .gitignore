@@ -49,7 +49,9 @@ credentials/
 secrets/
 .gcloud/
 .aws/
-*.md/
+# Ignore all markdown files except the main README.md
+*.md
+!README.md
 
 # ==============================================================================
 # IDE, Editors, and OS-Specific Files

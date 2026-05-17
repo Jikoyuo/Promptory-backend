@@ -1,0 +1,1231 @@
+openapi: 3.0.3
+info:
+  title: StockWise API
+  description: |
+    Multi-tenant stock management SaaS for SMBs. Serial-number tracking,
+    bundle/kit management, real-time low-stock alerts via WebSocket, demand
+    forecasting, and immutable audit trails.
+
+    ## Authentication
+    Send `Authorization: Bearer <jwt>` on every request to a protected route.
+    Tokens are issued by `/auth/login` and `/auth/register`. Access tokens
+    live 15 minutes; refresh tokens live 7 days.
+
+    ## Rate limiting
+    - Auth endpoints (`/auth/register`, `/auth/login`, `/auth/refresh`):
+      **20 requests per minute per IP** (in-memory limiter).
+    - Authenticated endpoints (when Redis is connected): **100 req/min per
+      user** and **1000 req/min per organization** (sliding window).
+
+    Rate-limited responses include `Retry-After` and `X-RateLimit-*` headers.
+
+    ## Pagination
+    List endpoints accept `?page=` and `?page_size=` (default 20, max 100)
+    and return:
+    ```
+    { "items": [...], "total": N, "page": P, "page_size": S, "total_pages": T }
+    ```
+
+    ## Errors
+    All errors share a consistent envelope:
+    ```
+    { "success": false, "error": "message" }
+    ```
+    Some endpoints add a `code` field (e.g. `RATE_LIMIT_IP`, `TOKEN_EXPIRED`).
+
+    ## Real-time
+    `GET /ws` upgrades to a WebSocket. Authenticate with `?token=<jwt>` or the
+    `Authorization` header. Send `{"action":"subscribe","topics":["alerts"]}`.
+  version: 1.0.0
+  contact:
+    name: StockWise API
+    url: https://stockwise.io
+  license:
+    name: Proprietary
+servers:
+  - url: http://localhost:8080
+    description: Local development
+  - url: https://api.stockwise.io
+    description: Production
+tags:
+  - name: System
+    description: Health, docs, real-time
+  - name: Auth
+    description: Registration, login, token refresh
+  - name: Products
+    description: Catalog, CSV import, per-product history
+  - name: Inventory
+    description: Stock levels, adjustments, transfers, alerts
+  - name: Warehouses
+    description: Warehouses and zones (aisle/rack/bin)
+  - name: Purchase Orders
+    description: Supplier orders and goods receipt
+  - name: Transfers
+    description: Inter-warehouse stock movement
+  - name: Adjustments
+    description: Approval-gated stock corrections
+  - name: Suppliers
+    description: Supplier directory and supplier-product links
+  - name: Reports
+    description: Summary, valuation, movements, forecast, reorder, export
+  - name: Integrations
+    description: Shopify / Tokopedia / Lazada / WooCommerce sync
+  - name: Webhooks
+    description: External event ingress (Stripe)
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Liveness probe
+      security: []
+      responses:
+        '200':
+          description: Server is up
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+
+  /openapi.yaml:
+    get:
+      tags: [System]
+      summary: Download this OpenAPI document
+      security: []
+      responses:
+        '200':
+          description: OpenAPI YAML
+          content:
+            application/yaml: {}
+
+  /docs:
+    get:
+      tags: [System]
+      summary: Swagger UI
+      security: []
+      responses:
+        '200':
+          description: HTML page
+          content:
+            text/html: {}
+
+  /ws:
+    get:
+      tags: [System]
+      summary: WebSocket upgrade
+      description: |
+        Upgrades to a WebSocket. Authenticate via `Authorization: Bearer <jwt>`
+        header (preferred) or `?token=<jwt>` query parameter. After connect,
+        send `{"action":"subscribe","topics":["alerts","inventory"]}`.
+      parameters:
+        - in: query
+          name: token
+          schema: { type: string }
+          required: false
+          description: JWT access token (fallback when headers can't be set)
+      responses:
+        '101':
+          description: Switching protocols
+        '401':
+          description: Missing or invalid token
+
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: Create organization with owner user
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+      responses:
+        '201':
+          description: Organization and owner created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Authenticate and issue tokens
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: Authenticated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate access and refresh tokens
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        '200':
+          description: New tokens
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke refresh token
+      responses:
+        '200':
+          description: Logged out
+
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      summary: Current authenticated user
+      responses:
+        '200':
+          description: User profile
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/products:
+    get:
+      tags: [Products]
+      summary: List products
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+        - in: query
+          name: category
+          schema: { type: string }
+        - in: query
+          name: q
+          schema: { type: string }
+          description: Search by name / SKU / barcode
+      responses:
+        '200':
+          description: Paginated product list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedProducts'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Products]
+      summary: Create product
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProductInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Product' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /api/v1/products/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    get:
+      tags: [Products]
+      summary: Get product detail with stock per warehouse
+      responses:
+        '200':
+          description: Product
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Product' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Products]
+      summary: Update product
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProductInput' }
+      responses:
+        '200':
+          description: Updated
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Products]
+      summary: Soft-delete product
+      responses:
+        '200': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/products/import:
+    post:
+      tags: [Products]
+      summary: Bulk CSV import
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [csv]
+              properties:
+                csv:
+                  type: string
+                  description: CSV body. Header row required.
+      responses:
+        '207':
+          description: Multi-status — per-row success/failure
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /api/v1/products/{id}/movements:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/PageSizeParam'
+      - in: query
+        name: warehouse_id
+        schema: { type: integer }
+      - in: query
+        name: type
+        schema:
+          type: string
+          enum: [in, out, transfer_in, transfer_out, adjustment]
+    get:
+      tags: [Products]
+      summary: Stock movement history for product
+      responses:
+        '200': { description: Movements }
+
+  /api/v1/products/{id}/serials:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    get:
+      tags: [Products]
+      summary: List serial numbers for product
+      responses:
+        '200': { description: Serial numbers }
+
+  /api/v1/inventory:
+    get:
+      tags: [Inventory]
+      summary: Stock levels across warehouses
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+        - in: query
+          name: warehouse_id
+          schema: { type: integer }
+        - in: query
+          name: product_id
+          schema: { type: integer }
+        - in: query
+          name: below_point
+          schema: { type: boolean }
+      responses:
+        '200':
+          description: Paginated inventory rows
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedInventory'
+
+  /api/v1/inventory/adjust:
+    post:
+      tags: [Inventory]
+      summary: Manual stock adjustment (creates pending approval record)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdjustmentInput' }
+      responses:
+        '201':
+          description: Adjustment created
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /api/v1/inventory/transfer:
+    post:
+      tags: [Inventory]
+      summary: Inter-warehouse transfer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TransferInput' }
+      responses:
+        '201':
+          description: Transfer created (draft)
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /api/v1/inventory/movements:
+    get:
+      tags: [Inventory]
+      summary: Movement audit log
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200': { description: Movements }
+
+  /api/v1/inventory/low-stock:
+    get:
+      tags: [Inventory]
+      summary: Products below reorder point
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200': { description: Low-stock items }
+
+  /api/v1/inventory/overstock:
+    get:
+      tags: [Inventory]
+      summary: Products above max stock threshold
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+        - in: query
+          name: threshold
+          schema: { type: integer, default: 100 }
+      responses:
+        '200': { description: Overstock items }
+
+  /api/v1/warehouses:
+    get:
+      tags: [Warehouses]
+      summary: List warehouses
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200': { description: Warehouses }
+    post:
+      tags: [Warehouses]
+      summary: Create warehouse
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WarehouseInput' }
+      responses:
+        '201': { description: Created }
+
+  /api/v1/warehouses/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    get:
+      tags: [Warehouses]
+      summary: Get warehouse
+      responses:
+        '200': { description: Warehouse }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Warehouses]
+      summary: Update warehouse
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WarehouseInput' }
+      responses:
+        '200': { description: Updated }
+
+  /api/v1/warehouses/{id}/zones:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    get:
+      tags: [Warehouses]
+      summary: List zones in warehouse
+      responses:
+        '200': { description: Zones }
+    post:
+      tags: [Warehouses]
+      summary: Create zone
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ZoneInput' }
+      responses:
+        '201': { description: Zone created }
+
+  /api/v1/purchase-orders:
+    get:
+      tags: [Purchase Orders]
+      summary: List purchase orders
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [draft, sent, partial, received, cancelled]
+      responses:
+        '200': { description: Orders }
+    post:
+      tags: [Purchase Orders]
+      summary: Create PO
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PurchaseOrderInput' }
+      responses:
+        '201': { description: Created }
+
+  /api/v1/purchase-orders/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    get:
+      tags: [Purchase Orders]
+      summary: Get PO
+      responses:
+        '200': { description: PO }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Purchase Orders]
+      summary: Update PO (only when draft)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PurchaseOrderInput' }
+      responses:
+        '200': { description: Updated }
+
+  /api/v1/purchase-orders/{id}/receive:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Purchase Orders]
+      summary: Record goods receipt
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  items:
+                    type: object
+                    required: [item_id, quantity_received]
+                    properties:
+                      item_id: { type: integer }
+                      quantity_received: { type: integer, minimum: 0 }
+                      batch_number: { type: string }
+                      expiry_date: { type: string, format: date }
+                      serials:
+                        type: array
+                        items: { type: string }
+                        description: Required when product is_serialized
+      responses:
+        '200': { description: Stock incremented and PO status updated }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /api/v1/purchase-orders/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Purchase Orders]
+      summary: Cancel PO
+      responses:
+        '200': { description: Cancelled }
+
+  /api/v1/transfers:
+    get:
+      tags: [Transfers]
+      summary: List transfers
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200': { description: Transfers }
+    post:
+      tags: [Transfers]
+      summary: Create transfer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TransferInput' }
+      responses:
+        '201': { description: Created }
+
+  /api/v1/transfers/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    get:
+      tags: [Transfers]
+      summary: Get transfer
+      responses:
+        '200': { description: Transfer }
+    put:
+      tags: [Transfers]
+      summary: Update transfer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TransferInput' }
+      responses:
+        '200': { description: Updated }
+
+  /api/v1/transfers/{id}/ship:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Transfers]
+      summary: Mark transfer in-transit
+      responses:
+        '200': { description: Shipped }
+
+  /api/v1/transfers/{id}/receive:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Transfers]
+      summary: Confirm receipt at destination
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  items:
+                    type: object
+                    required: [item_id, quantity_received]
+                    properties:
+                      item_id: { type: integer }
+                      quantity_received: { type: integer, minimum: 0 }
+      responses:
+        '200': { description: Stock applied at destination }
+
+  /api/v1/transfers/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Transfers]
+      summary: Cancel transfer (reverses in-transit hold)
+      responses:
+        '200': { description: Cancelled }
+
+  /api/v1/adjustments:
+    get:
+      tags: [Adjustments]
+      summary: List adjustments
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+        - in: query
+          name: status
+          schema: { type: string, enum: [pending, approved, rejected] }
+      responses:
+        '200': { description: Adjustments }
+    post:
+      tags: [Adjustments]
+      summary: Request stock adjustment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdjustmentInput' }
+      responses:
+        '201': { description: Created (status=pending) }
+
+  /api/v1/adjustments/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    get:
+      tags: [Adjustments]
+      summary: Get adjustment
+      responses:
+        '200': { description: Adjustment }
+
+  /api/v1/adjustments/{id}/approve:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Adjustments]
+      summary: Approve (applies stock_movements, requires admin/owner)
+      responses:
+        '200': { description: Approved }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/adjustments/{id}/reject:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Adjustments]
+      summary: Reject adjustment (requires admin/owner)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+      responses:
+        '200': { description: Rejected }
+
+  /api/v1/suppliers:
+    get:
+      tags: [Suppliers]
+      summary: List suppliers
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200': { description: Suppliers }
+    post:
+      tags: [Suppliers]
+      summary: Create supplier
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SupplierInput' }
+      responses:
+        '201': { description: Created }
+
+  /api/v1/suppliers/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    get:
+      tags: [Suppliers]
+      summary: Get supplier
+      responses:
+        '200': { description: Supplier }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Suppliers]
+      summary: Update supplier
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SupplierInput' }
+      responses:
+        '200': { description: Updated }
+    delete:
+      tags: [Suppliers]
+      summary: Soft-delete supplier
+      responses:
+        '200': { description: Deleted }
+
+  /api/v1/suppliers/{id}/products:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+      - $ref: '#/components/parameters/PageParam'
+      - $ref: '#/components/parameters/PageSizeParam'
+    get:
+      tags: [Suppliers]
+      summary: Products linked to supplier
+      responses:
+        '200': { description: Products }
+
+  /api/v1/reports/summary:
+    get:
+      tags: [Reports]
+      summary: Dashboard summary
+      responses:
+        '200': { description: Summary stats }
+
+  /api/v1/reports/valuation:
+    get:
+      tags: [Reports]
+      summary: Total inventory valuation
+      parameters:
+        - in: query
+          name: warehouse_id
+          schema: { type: integer }
+      responses:
+        '200': { description: Valuation }
+
+  /api/v1/reports/movements:
+    get:
+      tags: [Reports]
+      summary: Movement report by date range
+      parameters:
+        - in: query
+          name: from
+          required: true
+          schema: { type: string, format: date }
+        - in: query
+          name: to
+          required: true
+          schema: { type: string, format: date }
+      responses:
+        '200': { description: Movements }
+
+  /api/v1/reports/forecast:
+    get:
+      tags: [Reports]
+      summary: Demand forecast snapshots per product
+      responses:
+        '200': { description: Forecast }
+
+  /api/v1/reports/reorder:
+    get:
+      tags: [Reports]
+      summary: Reorder suggestions
+      responses:
+        '200': { description: Suggestions }
+
+  /api/v1/reports/export:
+    get:
+      tags: [Reports]
+      summary: Export to CSV/Excel
+      parameters:
+        - in: query
+          name: type
+          required: true
+          schema: { type: string, enum: [products, inventory, movements] }
+        - in: query
+          name: format
+          schema: { type: string, enum: [csv, xlsx], default: csv }
+      responses:
+        '200':
+          description: File stream
+          content:
+            text/csv: {}
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet: {}
+
+  /api/v1/integrations:
+    get:
+      tags: [Integrations]
+      summary: List configured integrations
+      responses:
+        '200': { description: Integrations }
+
+  /api/v1/integrations/{platform}/connect:
+    parameters:
+      - in: path
+        name: platform
+        required: true
+        schema:
+          type: string
+          enum: [shopify, tokopedia, lazada, woocommerce]
+    post:
+      tags: [Integrations]
+      summary: Connect external platform
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                api_key: { type: string }
+                api_secret: { type: string }
+                access_token: { type: string }
+      responses:
+        '200': { description: Connected }
+
+  /api/v1/integrations/{platform}/sync:
+    parameters:
+      - in: path
+        name: platform
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Integrations]
+      summary: Trigger sync now
+      responses:
+        '202': { description: Sync queued }
+
+  /api/v1/integrations/{platform}:
+    parameters:
+      - in: path
+        name: platform
+        required: true
+        schema: { type: string }
+    delete:
+      tags: [Integrations]
+      summary: Disconnect platform
+      responses:
+        '200': { description: Disconnected }
+
+  /api/v1/webhooks/stripe:
+    post:
+      tags: [Webhooks]
+      summary: Stripe webhook ingress
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200': { description: Acknowledged }
+        '400':
+          description: Invalid signature
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Pass a valid access token as `Authorization: Bearer <token>`. Tokens
+        are obtained from `/auth/login` or `/auth/register`. Access tokens
+        expire in 15 minutes; use `/auth/refresh` to rotate.
+
+  parameters:
+    IDParam:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
+    PageParam:
+      name: page
+      in: query
+      schema: { type: integer, default: 1, minimum: 1 }
+    PageSizeParam:
+      name: page_size
+      in: query
+      schema: { type: integer, default: 20, minimum: 1, maximum: 100 }
+
+  responses:
+    BadRequest:
+      description: Invalid request body or query params
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: Missing, invalid, or expired token
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: Insufficient role for this action
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: Duplicate / state conflict
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    RateLimited:
+      description: Too many requests
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          description: Seconds until next attempt allowed
+        X-RateLimit-Limit:
+          schema: { type: integer }
+        X-RateLimit-Remaining:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    Health:
+      type: object
+      properties:
+        status: { type: string, example: ok }
+
+    Error:
+      type: object
+      required: [success]
+      properties:
+        success: { type: boolean, example: false }
+        error: { type: string, example: "Invalid request: missing field" }
+        code: { type: string, example: "TOKEN_EXPIRED" }
+        message: { type: string }
+
+    SuccessEnvelope:
+      type: object
+      required: [success]
+      properties:
+        success: { type: boolean, example: true }
+        data: {}
+
+    Pagination:
+      type: object
+      properties:
+        total: { type: integer, format: int64 }
+        page: { type: integer }
+        page_size: { type: integer }
+        total_pages: { type: integer }
+
+    RegisterRequest:
+      type: object
+      required: [org_name, email, password, name]
+      properties:
+        org_name: { type: string, minLength: 2, maxLength: 255 }
+        email: { type: string, format: email }
+        password: { type: string, minLength: 8 }
+        name: { type: string, minLength: 1 }
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+
+    AuthResponse:
+      type: object
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        expires_in: { type: integer, example: 900 }
+        organization: { $ref: '#/components/schemas/Organization' }
+        user: { $ref: '#/components/schemas/User' }
+
+    Organization:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        name: { type: string }
+        plan:
+          type: string
+          enum: [free, starter, pro, enterprise]
+
+    User:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        org_id: { type: integer, format: int64 }
+        email: { type: string, format: email }
+        name: { type: string }
+        role:
+          type: string
+          enum: [owner, admin, staff, viewer]
+
+    Product:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        org_id: { type: integer, format: int64 }
+        sku: { type: string }
+        barcode: { type: string }
+        name: { type: string }
+        description: { type: string }
+        category: { type: string }
+        unit_of_measure: { type: string, example: pcs }
+        unit_cost: { type: number, format: double }
+        selling_price: { type: number, format: double }
+        reorder_point: { type: integer }
+        reorder_quantity: { type: integer }
+        is_serialized: { type: boolean }
+        is_bundle: { type: boolean }
+        is_active: { type: boolean }
+        image_url: { type: string }
+        custom_attributes:
+          type: array
+          items:
+            type: object
+            properties:
+              key: { type: string }
+              value: {}
+        variants:
+          type: array
+          items: { $ref: '#/components/schemas/ProductVariant' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    ProductVariant:
+      type: object
+      properties:
+        id: { type: integer }
+        product_id: { type: integer }
+        sku: { type: string }
+        name: { type: string }
+        price: { type: number, format: double }
+        cost: { type: number, format: double }
+
+    ProductInput:
+      type: object
+      required: [name, sku]
+      properties:
+        name: { type: string, maxLength: 255 }
+        sku: { type: string, maxLength: 100 }
+        barcode: { type: string }
+        description: { type: string }
+        category: { type: string }
+        unit_cost: { type: number, format: double }
+        selling_price: { type: number, format: double }
+        reorder_point: { type: integer, minimum: 0 }
+        reorder_quantity: { type: integer, minimum: 0 }
+        is_serialized: { type: boolean }
+        is_bundle: { type: boolean }
+        image_url: { type: string }
+        variants:
+          type: array
+          items: { $ref: '#/components/schemas/ProductVariant' }
+        custom_attributes:
+          type: array
+          items:
+            type: object
+            properties:
+              key: { type: string }
+              value: {}
+
+    PaginatedProducts:
+      allOf:
+        - $ref: '#/components/schemas/SuccessEnvelope'
+        - type: object
+          properties:
+            data:
+              allOf:
+                - $ref: '#/components/schemas/Pagination'
+                - type: object
+                  properties:
+                    items:
+                      type: array
+                      items: { $ref: '#/components/schemas/Product' }
+
+    InventoryRow:
+      type: object
+      properties:
+        id: { type: integer }
+        product_id: { type: integer }
+        product_name: { type: string }
+        product_sku: { type: string }
+        warehouse_id: { type: integer }
+        warehouse_name: { type: string }
+        quantity_on_hand: { type: integer }
+        reserved: { type: integer }
+        in_transit: { type: integer }
+        damaged: { type: integer }
+        available: { type: integer }
+
+    PaginatedInventory:
+      allOf:
+        - $ref: '#/components/schemas/SuccessEnvelope'
+        - type: object
+          properties:
+            data:
+              allOf:
+                - $ref: '#/components/schemas/Pagination'
+                - type: object
+                  properties:
+                    items:
+                      type: array
+                      items: { $ref: '#/components/schemas/InventoryRow' }
+
+    WarehouseInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, maxLength: 255 }
+        address: { type: string }
+        is_active: { type: boolean, default: true }
+
+    ZoneInput:
+      type: object
+      required: [name, level]
+      properties:
+        name: { type: string }
+        level:
+          type: string
+          enum: [aisle, rack, bin]
+        parent_zone_id: { type: integer, nullable: true }
+
+    PurchaseOrderInput:
+      type: object
+      required: [supplier_id, warehouse_id, items]
+      properties:
+        supplier_id: { type: integer }
+        warehouse_id: { type: integer }
+        expected_date: { type: string, format: date }
+        notes: { type: string }
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [product_id, quantity, unit_cost]
+            properties:
+              product_id: { type: integer }
+              variant_id: { type: integer, nullable: true }
+              quantity: { type: integer, minimum: 1 }
+              unit_cost: { type: number, format: double, minimum: 0 }
+
+    TransferInput:
+      type: object
+      required: [from_warehouse_id, to_warehouse_id, items]
+      properties:
+        from_warehouse_id: { type: integer }
+        to_warehouse_id: { type: integer }
+        notes: { type: string }
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [product_id, quantity]
+            properties:
+              product_id: { type: integer }
+              variant_id: { type: integer, nullable: true }
+              quantity: { type: integer, minimum: 1 }
+
+    AdjustmentInput:
+      type: object
+      required: [product_id, warehouse_id, new_quantity, reason]
+      properties:
+        product_id: { type: integer }
+        warehouse_id: { type: integer }
+        zone_id: { type: integer, nullable: true }
+        new_quantity: { type: integer, minimum: 0 }
+        reason:
+          type: string
+          enum: [damaged, found, lost, correction, expiry]
+        notes: { type: string }
+
+    SupplierInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, maxLength: 255 }
+        contact_person: { type: string }
+        email: { type: string, format: email }
+        phone: { type: string }
+        address: { type: string }
+        lead_time_days: { type: integer, minimum: 0 }
+        reliability_score: { type: number, format: double, minimum: 0, maximum: 1 }
+
+security:
+  - BearerAuth: []
